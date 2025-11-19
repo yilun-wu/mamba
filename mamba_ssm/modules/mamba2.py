@@ -159,6 +159,8 @@ class Mamba2(nn.Module, PyTorchModelHubMixin):
             (in case batch is small).
         Returns: same shape as u
         """
+        if inference_params is not None and inference_params.seqlen_offset > 0:
+            return self.inference_forward(u, seqlen, seq_idx, cu_seqlens, inference_params)
         seqlen_og = seqlen
         if seqlen is None:
             batch, seqlen, dim = u.shape
@@ -170,9 +172,20 @@ class Mamba2(nn.Module, PyTorchModelHubMixin):
         if inference_params is not None:
             inference_batch = cu_seqlens.shape[0] - 1 if cu_seqlens is not None else batch
             conv_state, ssm_state = self._get_states_from_cache(inference_params, inference_batch)
-            if inference_params.seqlen_offset > 0:
-                # The states are updated inplace
-                out, _, _ = self.step(u, conv_state, ssm_state)
+
+            # this does decoding for each token but is too slow because we're basically prefilling for each token
+            # replaced with inference_forward
+            if inference_params.seqlen_offset > 0 and False:
+                if u.shape[1] > 1:
+                    outs = []
+                    for img_seq_token_i in range(u.shape[1]):
+                        # conv and ssm states update in place
+                        out_i, _,_ = self.step(u[:,img_seq_token_i][:,None,:], conv_state, ssm_state)
+                        outs.append(out_i.squeeze(1)) # B,D
+                        inference_params.seqlen_offset +=1
+                    out = torch.stack(outs).permute(1,0,2)
+                else:
+                    out, _, _ = self.step(u, conv_state, ssm_state)
                 return out
 
         zxbcdt = self.in_proj(u)  # (B, L, d_in_proj) or (B * L, d_in_proj)
@@ -261,10 +274,12 @@ class Mamba2(nn.Module, PyTorchModelHubMixin):
             if ssm_state is not None:
                 y, last_state, *rest = y
                 if cu_seqlens is None:
-                    ssm_state.copy_(last_state)
+                    # ssm_state.copy_(last_state)
+                    inference_params.key_value_memory_dict[self.layer_idx] = (conv_state, last_state)
                 else:
                     varlen_states = rest[0]
-                    ssm_state.copy_(varlen_states)
+                    # ssm_state.copy_(varlen_states)
+                    inference_params.key_value_memory_dict[self.layer_idx] = (conv_state, varlen_states)
             y = rearrange(y, "b l h p -> b l (h p)")
             if self.rmsnorm:
                 y = self.norm(y, z)
@@ -273,6 +288,103 @@ class Mamba2(nn.Module, PyTorchModelHubMixin):
             if seqlen_og is not None:
                 y = rearrange(y, "b l d -> (b l) d")
             out = self.out_proj(y)
+        return out
+
+    def inference_forward(self, u, seqlen=None, seq_idx=None, cu_seqlens=None, inference_params=None):
+        """
+        initial states are provided for ssm states
+        """
+                
+        batch, seqlen, dim = u.shape
+      
+
+        inference_batch = batch
+        conv_state, ssm_state = self._get_states_from_cache(inference_params, inference_batch)
+
+
+        zxbcdt = self.in_proj(u)  # (B, L, d_in_proj) or (B * L, d_in_proj)
+
+
+        # If the model is loaded in fp16, without the .float() here, A might be -inf
+        A = -torch.exp(self.A_log.float())  # (nheads) or (d_inner, d_state)
+        dt_limit_kwargs = {} if self.dt_limit == (0.0, float("inf")) else dict(dt_limit=self.dt_limit)
+        
+        d_mlp = (zxbcdt.shape[-1] - 2 * self.d_ssm - 2 * self.ngroups * self.d_state - self.nheads) // 2
+        z0, x0, z, xBC, dt = torch.split(
+            zxbcdt,
+            [d_mlp, d_mlp, self.d_ssm, self.d_ssm + 2 * self.ngroups * self.d_state, self.nheads],
+            dim=-1
+        )
+     
+     
+        
+            
+
+        xBC = self.act(
+                    self.conv1d(xBC.transpose(1, 2)).transpose(1, 2)[:, :-(self.d_conv - 1)]
+                )  # (B, L, self.d_ssm + 2 * ngroups * d_state)
+
+        
+        # width = self.conv1d.weight.shape[-1]
+        # if conv_state.shape[-1] == width:
+        #     conv_state = conv_state[..., 1:]
+        # xBC, final_conv_state = causal_conv1d_fn(
+        #     xBC.transpose(1, 2),
+        #     rearrange(self.conv1d.weight, "d 1 w -> d w"),
+        #     bias=self.conv1d.bias,
+        #     activation=self.activation,
+        #     seq_idx=seq_idx,
+        #     initial_states=conv_state,
+        #     return_final_states=True,
+        # )
+        # xBC = xBC.transpose(1, 2)
+        # conv_state.copy_(final_conv_state)
+
+
+        # xBC = causal_conv1d_fn(
+        #             xBC.transpose(1, 2),
+        #             rearrange(self.conv1d.weight, "d 1 w -> d w"),
+        #             bias=self.conv1d.bias,
+        #             activation=self.activation,
+        #             seq_idx=seq_idx,
+        #         ).transpose(1, 2)
+        
+
+        x, B, C = torch.split(xBC, [self.d_ssm, self.ngroups * self.d_state, self.ngroups * self.d_state], dim=-1)
+
+
+        y = mamba_chunk_scan_combined(
+            rearrange(x, "b l (h p) -> b l h p", p=self.headdim),
+            dt,
+            A,
+            rearrange(B, "b l (g n) -> b l g n", g=self.ngroups),
+            rearrange(C, "b l (g n) -> b l g n", g=self.ngroups),
+            chunk_size=self.chunk_size,
+            D=rearrange(self.D, "(h p) -> h p", p=self.headdim) if self.D_has_hdim else self.D,
+            z=rearrange(z, "b l (h p) -> b l h p", p=self.headdim) if not self.rmsnorm else None,
+            dt_bias=self.dt_bias,
+            dt_softplus=True,
+            seq_idx=seq_idx,
+            initial_states=ssm_state,
+            cu_seqlens=cu_seqlens,
+            **dt_limit_kwargs,
+            return_final_states=ssm_state is not None,
+            return_varlen_states=cu_seqlens is not None and inference_params is not None,
+        )
+        y, last_state, *rest = y
+        # ssm_state.copy_(last_state)
+        inference_params.key_value_memory_dict[self.layer_idx] = (conv_state, last_state)
+           
+           
+        y = rearrange(y, "b l h p -> b l (h p)")
+        if self.rmsnorm:
+            y = self.norm(y, z)
+        if d_mlp > 0:
+            y = torch.cat([F.silu(z0) * x0, y], dim=-1)
+    
+    
+        out = self.out_proj(y)
+        
         return out
 
     def step(self, hidden_states, conv_state, ssm_state):
